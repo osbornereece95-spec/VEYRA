@@ -27,6 +27,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
+from email_templates import build_invitation_email
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
@@ -244,6 +245,11 @@ class ManagementLiveChallengeRequest(BaseModel):
     end_date: date | None = None
     status: str = Field(default="draft", max_length=20)
 
+
+class ManagementInvitationRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    expires_in_days: int = Field(default=7, ge=1, le=90)
+
 def hash_invitation(code: str) -> str:
     return hashlib.sha256(code.strip().encode()).hexdigest()
 
@@ -438,6 +444,205 @@ def management_me(
         "authenticated": True,
         "founder": founder
     }
+
+
+@app.get("/management/invitations")
+def management_list_invitations(
+    founder=Depends(get_management_founder)
+):
+    with connect_db() as db:
+        ensure_management_invitations_table(db)
+        rows = db.execute(
+            """
+            SELECT
+                id, email, expires_at, sent_at, accepted_at,
+                revoked_at, created_at,
+                CASE
+                    WHEN revoked_at IS NOT NULL THEN 'revoked'
+                    WHEN accepted_at IS NOT NULL THEN 'accepted'
+                    WHEN expires_at <= NOW() THEN 'expired'
+                    ELSE 'pending'
+                END AS status
+            FROM management_invitations
+            ORDER BY created_at DESC, id DESC
+            """
+        ).fetchall()
+
+    return {
+        "total": len(rows),
+        "invitations": [dict(row) for row in rows]
+    }
+
+
+@app.post("/management/invitations", status_code=201)
+def management_create_invitation(
+    data: ManagementInvitationRequest,
+    founder=Depends(get_management_founder)
+):
+    email = data.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address")
+
+    code = secrets.token_urlsafe(18)
+    code_hash = hash_invitation(code)
+
+    with connect_db() as db:
+        ensure_management_invitations_table(db)
+        db.execute(
+            """
+            INSERT INTO invitations (code_hash, created_at)
+            VALUES (%s, %s)
+            """,
+            (code_hash, datetime.now(timezone.utc).isoformat())
+        )
+        invitation = db.execute(
+            """
+            INSERT INTO management_invitations (
+                email, code_hash, expires_at
+            )
+            VALUES (
+                %s, %s, NOW() + (%s * INTERVAL '1 day')
+            )
+            RETURNING id, email, expires_at, created_at
+            """,
+            (email, code_hash, data.expires_in_days)
+        ).fetchone()
+
+    app_url = "https://app.veyracreatornetwork.co.uk"
+    email_preview = build_invitation_email(
+        code, app_url, str(invitation["expires_at"]), email
+    )
+
+    return {
+        "message": "Invitation created. Copy the code and share it with the creator.",
+        "invitation": dict(invitation),
+        "invitation_code": code,
+        "app_url": app_url,
+        "email_preview": email_preview,
+        "email_sent": False
+    }
+
+
+@app.post("/management/invitations/{invitation_id}/resend")
+def management_resend_invitation(
+    invitation_id: int,
+    founder=Depends(get_management_founder)
+):
+    with connect_db() as db:
+        ensure_management_invitations_table(db)
+        existing = db.execute(
+            """
+            SELECT id, email
+            FROM management_invitations
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (invitation_id,)
+        ).fetchone()
+
+        if not existing:
+            raise HTTPException(status_code=404, detail="Invitation not found")
+
+        if db.execute(
+            """
+            SELECT id FROM management_invitations
+            WHERE id = %s AND (accepted_at IS NOT NULL OR revoked_at IS NOT NULL)
+            """,
+            (invitation_id,)
+        ).fetchone():
+            raise HTTPException(
+                status_code=400,
+                detail="Accepted or revoked invitations cannot be resent"
+            )
+
+        old = db.execute(
+            """
+            UPDATE management_invitations
+            SET revoked_at = NOW(), updated_at = NOW()
+            WHERE id = %s
+            RETURNING code_hash
+            """,
+            (invitation_id,)
+        ).fetchone()
+
+        db.execute(
+            "UPDATE invitations SET used = 1 WHERE code_hash = %s",
+            (old["code_hash"],)
+        )
+
+        code = secrets.token_urlsafe(18)
+        code_hash = hash_invitation(code)
+        db.execute(
+            """
+            INSERT INTO invitations (code_hash, created_at)
+            VALUES (%s, %s)
+            """,
+            (code_hash, datetime.now(timezone.utc).isoformat())
+        )
+        invitation = db.execute(
+            """
+            INSERT INTO management_invitations (
+                email, code_hash, expires_at
+            )
+            VALUES (%s, %s, NOW() + INTERVAL '7 days')
+            RETURNING id, email, expires_at, created_at
+            """,
+            (existing["email"], code_hash)
+        ).fetchone()
+
+    app_url = "https://app.veyracreatornetwork.co.uk"
+    email_preview = build_invitation_email(
+        code, app_url, str(invitation["expires_at"]), existing["email"]
+    )
+
+    return {
+        "message": "A replacement invitation was created. Copy and share the new code.",
+        "invitation": dict(invitation),
+        "invitation_code": code,
+        "app_url": app_url,
+        "email_preview": email_preview,
+        "email_sent": False
+    }
+
+
+@app.post("/management/invitations/{invitation_id}/revoke")
+def management_revoke_invitation(
+    invitation_id: int,
+    founder=Depends(get_management_founder)
+):
+    with connect_db() as db:
+        ensure_management_invitations_table(db)
+        invitation = db.execute(
+            """
+            SELECT id, code_hash, accepted_at, revoked_at
+            FROM management_invitations
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (invitation_id,)
+        ).fetchone()
+
+        if not invitation:
+            raise HTTPException(status_code=404, detail="Invitation not found")
+        if invitation["accepted_at"] is not None:
+            raise HTTPException(status_code=400, detail="Accepted invitations cannot be revoked")
+        if invitation["revoked_at"] is not None:
+            raise HTTPException(status_code=400, detail="Invitation is already revoked")
+
+        db.execute(
+            """
+            UPDATE management_invitations
+            SET revoked_at = NOW(), updated_at = NOW()
+            WHERE id = %s
+            """,
+            (invitation_id,)
+        )
+        db.execute(
+            "UPDATE invitations SET used = 1 WHERE code_hash = %s",
+            (invitation["code_hash"],)
+        )
+
+    return {"message": "Invitation revoked successfully", "invitation_id": invitation_id}
 
 
 def check_admin(x_admin_key: str = Header(...)):
@@ -1037,6 +1242,30 @@ def management_delete_campaign(
         "campaign_id": campaign_id
     }
 
+
+
+def ensure_management_invitations_table(db):
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS management_invitations (
+            id BIGSERIAL PRIMARY KEY,
+            email TEXT NOT NULL,
+            code_hash TEXT NOT NULL UNIQUE,
+            expires_at TIMESTAMPTZ NOT NULL,
+            sent_at TIMESTAMPTZ,
+            accepted_at TIMESTAMPTZ,
+            revoked_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS management_invitations_email_idx
+        ON management_invitations (lower(email), created_at DESC)
+        """
+    )
 
 
 def ensure_management_announcements_table(db):
@@ -2623,13 +2852,19 @@ def register(data: RegisterRequest):
         )
 
     with connect_db() as db:
-        # Lock and validate the invitation.
+        # Lock and validate the invitation, including Management expiry/revocation.
+        ensure_management_invitations_table(db)
         invitation = db.execute(
             """
-            SELECT id, used
-            FROM invitations
-            WHERE code_hash = %s
-            FOR UPDATE
+            SELECT
+                i.id, i.used,
+                mi.id AS management_invitation_id,
+                mi.expires_at, mi.revoked_at
+            FROM invitations i
+            LEFT JOIN management_invitations mi
+                ON mi.code_hash = i.code_hash
+            WHERE i.code_hash = %s
+            FOR UPDATE OF i
             """,
             (hash_invitation(data.invitation_code),)
         ).fetchone()
@@ -2639,6 +2874,12 @@ def register(data: RegisterRequest):
                 status_code=400,
                 detail="Invalid or already used invitation code"
             )
+
+        if invitation["management_invitation_id"] is not None:
+            if invitation["revoked_at"] is not None:
+                raise HTTPException(status_code=400, detail="This invitation has been revoked")
+            if invitation["expires_at"] <= datetime.now(timezone.utc):
+                raise HTTPException(status_code=400, detail="This invitation has expired")
 
         # Only imported creators are eligible.
         performance = db.execute(
@@ -2708,6 +2949,16 @@ def register(data: RegisterRequest):
             "UPDATE invitations SET used = 1 WHERE id = %s",
             (invitation["id"],)
         )
+
+        if invitation["management_invitation_id"] is not None:
+            db.execute(
+                """
+                UPDATE management_invitations
+                SET accepted_at = NOW(), updated_at = NOW()
+                WHERE id = %s
+                """,
+                (invitation["management_invitation_id"],)
+            )
 
     return {
         "message": "Account activated successfully",

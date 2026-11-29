@@ -13,6 +13,7 @@ import PerformanceDashboard from './PerformanceDashboard';
 import CampaignsDashboard from './CampaignsDashboard';
 import AnnouncementsDashboard from './AnnouncementsDashboard';
 import LiveChallengesDashboard from './LiveChallengesDashboard';
+import InvitationsDashboard from './InvitationsDashboard';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
 
@@ -137,7 +138,7 @@ function App() {
     Campaigns: 'Create and manage creator campaigns.',
     Announcements: 'Share important updates with your creators.',
     'Live Challenges': 'Create and manage live challenges for your creator network.',
-    Invitations: 'Generate and manage creator invitation codes.',
+    Invitations: 'Create invitations and track creator registrations.',
     Reports: 'Review and export network reports.',
     'Activity Log': 'Track actions and changes across your management system.',
     Settings: 'Manage your management system preferences.',
@@ -291,7 +292,7 @@ function App() {
               <h1>{activePage === 'Overview' ? 'Welcome to VEYRA.' : activePage}</h1>
               <p>{pageDescriptions[activePage]}</p>
             </div>
-            {activePage !== 'Overview' && activePage !== 'Campaigns' && activePage !== 'Announcements' && activePage !== 'Live Challenges' && (
+            {activePage !== 'Overview' && activePage !== 'Campaigns' && activePage !== 'Announcements' && activePage !== 'Live Challenges' && activePage !== 'Invitations' && (
               <button className="primary-button" onClick={() => alert('This feature will be connected to the backend in a later step.')}>
                 <Plus size={17} /> Create new
               </button>
@@ -356,7 +357,7 @@ function App() {
                     { label: 'Manage creators', icon: Users, page: 'Creators', desc: 'View your network' },
                     { label: 'Upload performance', icon: ChartNoAxesCombined, page: 'Performance', desc: 'Import Excel data' },
                     { label: 'Create campaign', icon: Megaphone, page: 'Campaigns', desc: 'Launch a campaign' },
-                    { label: 'Generate invitations', icon: Ticket, page: 'Invitations', desc: 'Create invite codes' },
+                    { label: 'Manage invitations', icon: Ticket, page: 'Invitations', desc: 'Invite and track creators' },
                   ].map(item => {
                     const Icon = item.icon;
                     return (
@@ -376,6 +377,8 @@ function App() {
             <AnnouncementsDashboard />
           ) : activePage === 'Live Challenges' ? (
             <LiveChallengesDashboard />
+          ) : activePage === 'Invitations' ? (
+            <InvitationsDashboard />
           ) : activePage === 'Performance' ? (
           <PerformanceDashboard />
         ) : activePage === 'Creators' ? (
