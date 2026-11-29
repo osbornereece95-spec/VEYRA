@@ -254,6 +254,58 @@ def hash_invitation(code: str) -> str:
     return hashlib.sha256(code.strip().encode()).hexdigest()
 
 
+def send_invitation_email(to_email: str, email_content: dict) -> dict:
+    """Send a VEYRA invitation using the Resend API."""
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    from_email = os.getenv("RESEND_FROM_EMAIL", "").strip()
+
+    if not api_key or not from_email:
+        return {
+            "sent": False,
+            "error": "Resend API key or sender address is not configured."
+        }
+
+    payload = {
+        "from": from_email,
+        "to": [to_email],
+        "subject": email_content["subject"],
+        "html": email_content["html"],
+        "text": email_content["text"],
+    }
+
+    request = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            return {
+                "sent": True,
+                "id": result.get("id"),
+                "error": None,
+            }
+    except HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        logger.error("Resend rejected invitation email (HTTP %s): %s", exc.code, error_body[:1000])
+        return {
+            "sent": False,
+            "error": f"Resend rejected the email (HTTP {exc.code})."
+        }
+    except (URLError, TimeoutError, OSError) as exc:
+        logger.error("Resend invitation email request failed: %s", exc)
+        return {
+            "sent": False,
+            "error": "Could not connect to Resend. The invitation code is still available."
+        }
+
+
 def normalise_username(username: str) -> str:
     return str(username).strip().lstrip("@").lower()
 
@@ -512,14 +564,31 @@ def management_create_invitation(
     email_preview = build_invitation_email(
         code, app_url, str(invitation["expires_at"]), email
     )
+    email_result = send_invitation_email(email, email_preview)
+
+    if email_result["sent"]:
+        with connect_db() as db:
+            db.execute(
+                """
+                UPDATE management_invitations
+                SET sent_at = NOW(), updated_at = NOW()
+                WHERE id = %s
+                """,
+                (invitation["id"],)
+            )
 
     return {
-        "message": "Invitation created. Copy the code and share it with the creator.",
+        "message": (
+            "Invitation created and email accepted by Resend."
+            if email_result["sent"]
+            else "Invitation created, but email could not be sent. Copy and share the code manually."
+        ),
         "invitation": dict(invitation),
         "invitation_code": code,
         "app_url": app_url,
         "email_preview": email_preview,
-        "email_sent": False
+        "email_sent": email_result["sent"],
+        "email_error": email_result["error"]
     }
 
 
@@ -594,14 +663,31 @@ def management_resend_invitation(
     email_preview = build_invitation_email(
         code, app_url, str(invitation["expires_at"]), existing["email"]
     )
+    email_result = send_invitation_email(existing["email"], email_preview)
+
+    if email_result["sent"]:
+        with connect_db() as db:
+            db.execute(
+                """
+                UPDATE management_invitations
+                SET sent_at = NOW(), updated_at = NOW()
+                WHERE id = %s
+                """,
+                (invitation["id"],)
+            )
 
     return {
-        "message": "A replacement invitation was created. Copy and share the new code.",
+        "message": (
+            "Replacement invitation created and email accepted by Resend."
+            if email_result["sent"]
+            else "Replacement invitation created, but email could not be sent. Copy and share the new code manually."
+        ),
         "invitation": dict(invitation),
         "invitation_code": code,
         "app_url": app_url,
         "email_preview": email_preview,
-        "email_sent": False
+        "email_sent": email_result["sent"],
+        "email_error": email_result["error"]
     }
 
 

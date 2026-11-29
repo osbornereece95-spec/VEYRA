@@ -89,7 +89,7 @@ export default function InvitationsDashboard() {
       if (!response.ok) throw new Error(result.detail || 'Unable to create invitation.');
       setGenerated(result);
       setEmail('');
-      setSuccess('Invitation code created. Copy it and share it with the creator.');
+      setSuccess(result.message || 'Invitation created.');
       await loadInvitations();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create invitation.');
@@ -113,7 +113,7 @@ export default function InvitationsDashboard() {
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.detail || 'Unable to resend invitation.');
       setGenerated(result);
-      setSuccess('Replacement code created. Share the new code with the creator.');
+      setSuccess(result.message || 'Replacement invitation created.');
       await loadInvitations();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to resend invitation.');
