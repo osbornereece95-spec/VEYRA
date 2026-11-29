@@ -279,6 +279,8 @@ def send_invitation_email(to_email: str, email_content: dict) -> dict:
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "VEYRA-Creator-Network/1.0",
         },
         method="POST",
     )
